@@ -1,6 +1,4 @@
-# TODO: Implement application-layer message protocols/formats here.
 import json
-from typing import Protocol
 
 class ChatMessage:
     def __init__(self, proto, msg_type, sender, recipient, payload):
