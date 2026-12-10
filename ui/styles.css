@@ -1,20 +1,24 @@
-.hidden{
+.hidden {
     display: none;
 }
+
 .phone-frame {
     max-width: 420px;
     min-height: 90vh;
-    margin : auto;
+    margin: auto;
     background-color: #e6d2a8;
     border: 3px solid #2b2623;
-    padding : 20px;
+    padding: 20px;
+    box-sizing: border-box;
 }
+
 .folder-title {
     font-family: "Courier New", Courier, monospace;
     text-transform: uppercase;
     color: #8b1e1e;
     letter-spacing: 2px;
 }
+
 .classified-stamp {
     font-family: "Courier New", Courier, monospace;
     text-transform: uppercase;
@@ -26,6 +30,7 @@
     font-size: 13px;
     margin-bottom: 20px;
 }
+
 .folder-btn {
     display: block;
     width: 100%;
@@ -34,19 +39,30 @@
     background-color: #d4bc8b;
     border: 2px solid #2b2623;
     cursor: pointer;
+    box-sizing: border-box;
 }
+
 .chat-header {
     border-bottom: 2px solid #2b2623;
     padding-bottom: 10px;
     margin-bottom: 14px;
 }
+
+#message-list {
+    max-height: 45vh;
+    overflow-y: auto;
+    margin-bottom: 12px;
+}
+
 .playing-card {
     background-color: #fffdf7;
     border: 2px solid #2b2623;
     border-radius: 8px;
     padding: 10px 12px;
     margin-bottom: 10px;
+    word-wrap: break-word;
 }
+
 .chalk-typing {
     background-color: #1f2421;
     color: #f0eee9;
@@ -54,6 +70,7 @@
     padding: 8px 12px;
     margin-bottom: 10px;
 }
+
 .mugshot-box {
     background-color: #d8d3c8;
     border: 2px solid #2b2623;
@@ -61,17 +78,38 @@
     padding: 12px;
     margin-top: 12px;
     text-align: center;
+    box-sizing: border-box;
 }
+
 .mugshot-placard {
     background-color: #1f2421;
     color: #ffffff;
     font-family: "Courier New", Courier, monospace;
     padding: 8px 12px;
+    margin-top: 10px;
+    border-radius: 6px;
+    font-weight: bold;
     text-align: center;
 }
+
 .text-input {
+    width: 100%;
+    box-sizing: border-box;
     padding: 10px;
+    margin-bottom: 10px;
     border: 2px solid #2b2623;
     background-color: #fffdf7;
     font-family: "Courier New", Courier, monospace;
+}
+
+#submitBtn,
+#backBtn,
+#backBttn,
+#cup-wire-call,
+#male-btn,
+#female-btn {
+    padding: 8px 12px;
+    margin-right: 6px;
+    margin-bottom: 10px;
+    cursor: pointer;
 }

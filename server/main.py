@@ -1,8 +1,8 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import time
 import socket
 import threading
+import time
 from server.connection_manager import ConnectionManager
 from server.protocol import FrameBuffer, ProtocolError, decodeMessage, encodeMessage
 
@@ -15,8 +15,13 @@ METRICS_HTTP_PORT = 5001
 RECV_BUFFER_SIZE = 4096
 CLIENT_IDLE_TIMEOUT = 6.0  # Detect dead/airplane-mode clients within ~6s
 
-def start_metrics_http_server(manager: ConnectionManager, host: str = DEFAULT_HOST, port: int = METRICS_HTTP_PORT) -> None:
-    """Serve live server metrics on http://<host>:5001/metrics (auto-refreshes every 1s)."""
+
+def start_metrics_http_server(
+    manager: ConnectionManager,
+    host: str = DEFAULT_HOST,
+    port: int = METRICS_HTTP_PORT,
+) -> None:
+    """Serve live server metrics on /metrics (HTML, auto-refreshes every 1s) and /metrics.json."""
 
     class MetricsHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -32,6 +37,7 @@ def start_metrics_http_server(manager: ConnectionManager, host: str = DEFAULT_HO
                 self.wfile.write(body)
                 return
 
+            users_display = ", ".join(metrics["online_users"]) or "none"
             html = f"""<!doctype html>
 <html>
 <head>
@@ -55,7 +61,7 @@ def start_metrics_http_server(manager: ConnectionManager, host: str = DEFAULT_HO
     <div class="card"><div class="val">{metrics['messages_queued']}</div><div class="lbl">Offline Queued</div></div>
     <div class="card"><div class="val">{metrics['duplicates_dropped']}</div><div class="lbl">Duplicates Dropped</div></div>
   </div>
-  <p style="margin-top:16px;color:#aaa;">Online users: {", ".join(metrics["online_users"]) or "none"}</p>
+  <p style="margin-top:16px;color:#aaa;">Online users: {users_display}</p>
 </body>
 </html>""".encode("utf-8")
             self.send_response(200)
@@ -65,19 +71,18 @@ def start_metrics_http_server(manager: ConnectionManager, host: str = DEFAULT_HO
             self.wfile.write(html)
 
         def log_message(self, format: str, *args: object) -> None:
-            # Suppress noisy HTTP access logs in the server terminal
+            # Suppress noisy HTTP polling logs in the server terminal
             return
 
     httpd = ThreadingHTTPServer((host, port), MetricsHandler)
-    t = threading.Thread(target=httpd.serve_forever, name="MetricsHTTP", daemon=True)
-    t.start()
+    threading.Thread(target=httpd.serve_forever, name="MetricsHTTP", daemon=True).start()
     print(f"[METRICS UI] Live dashboard available at http://127.0.0.1:{port}/metrics")
 
 
 def metrics_ticker(manager: ConnectionManager, interval: float = 1.0) -> None:
     """
-    Background thread that prints live metrics every second whenever state changes
-    (or every 5s as a status heartbeat), giving instant visual feedback during bursts.
+    Background thread that prints live metrics every `interval` seconds whenever
+    any counter changes (and every 5 ticks as a periodic status check).
     """
     last_snapshot: tuple[int, int, int, int] | None = None
     ticks_since_print = 0
@@ -104,11 +109,44 @@ def metrics_ticker(manager: ConnectionManager, interval: float = 1.0) -> None:
             ticks_since_print = 0
 
 
+def _relay_or_queue_message(msg, sender_id: str, manager: ConnectionManager) -> None:
+    """Deliver a chat message to an online recipient or enqueue it if offline."""
+    # Enforce authenticated identity on `msg.sender` to prevent sender spoofing
+    msg.sender = sender_id
+    target_conn, target_proto = manager.get_client_target(msg.recipient)
+
+    if target_conn is not None:
+        # Deduplicate live retries carrying an already-delivered msg_id
+        if not manager.mark_message_seen(msg.recipient, msg.msg_id):
+            print(f"[DUPLICATE] Dropped live retry {msg.msg_id} for {msg.recipient}")
+            return
+
+        # Translate the message into the recipient's active wire protocol (PIPE <-> JSON)
+        wire_bytes = encodeMessage(msg, target_proto=target_proto)
+        try:
+            target_conn.sendall(wire_bytes)
+        except OSError as exc:
+            print(f"[SEND ERROR] to {msg.recipient}: {exc}")
+            manager.queue_offline_message(msg)
+            return
+
+        manager.increment_messages_relayed(1)
+        print(f"[RELAY] {sender_id} -> {msg.recipient} ({msg.proto} -> {target_proto})")
+        return
+
+    # Recipient is offline: enqueue in ordered per-user queue with msg_id deduplication
+    if manager.queue_offline_message(msg):
+        print(f"[QUEUED] {sender_id} -> {msg.recipient} offline (id={msg.msg_id})")
+    else:
+        print(f"[DUPLICATE] Dropped offline retry {msg.msg_id} for {msg.recipient}")
+
+
 def handle_client(conn: socket.socket, addr: tuple[str, int], manager: ConnectionManager) -> None:
     """
     Runs in its own thread for a single connected client socket (`conn`).
-    Reads incoming TCP byte streams, reassembles delimited frames, decodes
-    protocol messages, routes or queues traffic, and guarantees thread-safe cleanup.
+    Reads incoming TCP byte streams, reassembles delimited frames, answers
+    transport heartbeats, decodes protocol messages, routes or queues traffic,
+    and guarantees thread-safe cleanup.
     """
     # Use temporary "ip:port" ID until the client sends an explicit LOGIN frame
     client_id = f"{addr[0]}:{addr[1]}"
@@ -125,7 +163,6 @@ def handle_client(conn: socket.socket, addr: tuple[str, int], manager: Connectio
         # `with conn:` ensures the underlying OS socket descriptor is closed on exit
         with conn:
             while True:
-                # Blocks until bytes arrive, peer closes connection, or socket errors
                 data = conn.recv(RECV_BUFFER_SIZE)
 
                 # Empty bytes `b""` in TCP means the peer performed an orderly shutdown
@@ -133,13 +170,9 @@ def handle_client(conn: socket.socket, addr: tuple[str, int], manager: Connectio
                     print(f"[DISCONNECT] {client_id} closed connection cleanly.")
                     break
 
-
-
-                # Feed raw bytes into the stream buffer to extract complete '\n' frames
                 try:
                     lines = frame_buf.feed(data)
                 except ProtocolError as exc:
-                    # Drop connection on framing/UTF-8 violations (e.g., oversized stream)
                     print(f"[PROTOCOL ERROR] from {client_id}: {exc}")
                     break
 
@@ -150,11 +183,9 @@ def handle_client(conn: socket.socket, addr: tuple[str, int], manager: Connectio
                         continue
 
                     print(f"[RECV] from {client_id} ({len(line)} chars): {line!r}")
-                    # Parse each complete frame into a normalized ChatMessage (PIPE or JSON)
                     try:
                         msg = decodeMessage(line)
                     except ProtocolError as exc:
-                        # Ignore single malformed frames without killing a healthy session
                         print(f"[BAD MESSAGE] from {client_id}: {exc}")
                         continue
 
@@ -170,41 +201,10 @@ def handle_client(conn: socket.socket, addr: tuple[str, int], manager: Connectio
                         print(f"[LOGIN] {old_id} logged in as {client_id} ({msg.proto})")
 
                     elif msg.msg_type == "msg":
-                        # Reject messages before LOGIN so unauthenticated sockets cannot route traffic
                         if not is_logged_in:
                             print(f"[REJECT] Unauthenticated message from {client_id}")
                             continue
-
-                        # Enforce authenticated identity on `msg.sender` to prevent sender spoofing
-                        msg.sender = client_id
-
-                        # Look up recipient's live socket AND their preferred wire protocol
-                        target_conn, target_proto = manager.get_client_target(msg.recipient)
-
-                        if target_conn is not None:
-                            # Deduplicate live retries carrying an already-delivered msg_id
-                            if not manager.mark_message_seen(msg.recipient, msg.msg_id):
-                                print(f"[DUPLICATE] Dropped live retry {msg.msg_id} for {msg.recipient}")
-                                continue
-
-                            # Translate the message into the recipient's active protocol (PIPE <-> JSON)
-                            wire_bytes = encodeMessage(msg, target_proto=target_proto)
-                            try:
-                                target_conn.sendall(wire_bytes)
-                            except OSError as exc:
-                                print(f"[SEND ERROR] to {msg.recipient}: {exc}")
-                                # Socket broke mid-send; queue message for delivery when recipient reconnects
-                                manager.queue_offline_message(msg)
-                                continue
-
-                            manager.increment_messages_relayed(1)
-                            print(f"[RELAY] {client_id} -> {msg.recipient} ({msg.proto} -> {target_proto})")
-                        else:
-                            # Recipient is offline: store in ordered queue with msg_id deduplication
-                            if manager.queue_offline_message(msg):
-                                print(f"[QUEUED] {client_id} -> {msg.recipient} offline (id={msg.msg_id})")
-                            else:
-                                print(f"[DUPLICATE] Dropped offline retry {msg.msg_id} for {msg.recipient}")
+                        _relay_or_queue_message(msg, client_id, manager)
 
     except TimeoutError:
         # Occurs when a client enters airplane mode and stops sending PING heartbeats
@@ -213,22 +213,21 @@ def handle_client(conn: socket.socket, addr: tuple[str, int], manager: Connectio
         # Occurs when a client drops abruptly (e.g., killing the app or toggling airplane mode)
         print(f"[DROP] {client_id} reset the connection.")
     except OSError as exc:
-        # Catch remaining socket/network errors so one bad client never crashes the server
         print(f"[SOCKET ERROR] {client_id}: {exc}")
     finally:
         # Pass `expected_conn=conn` so an old dead socket cannot accidentally delete
         # a newer socket if the same user already reconnected under `client_id`.
-        manager.remove_client(client_id, expected_conn=conn)
-        print(f"[CLEANUP] {client_id} removed | Active: {manager.get_metrics()['active_connections']}")
+        removed = manager.remove_client(client_id, expected_conn=conn)
+        if removed is not False:
+            print(f"[CLEANUP] {client_id} removed | Active: {manager.get_metrics()['active_connections']}")
 
 
 def start_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
     """
-    Create a listening TCP socket, bind to (host, port), and spawn a daemon
-    thread for every accepted client connection.
+    Create a listening TCP socket, bind to (host, port), start background
+    metrics threads, and spawn a daemon thread for every accepted client.
     """
     manager = ConnectionManager()
-    """Start TCP chat server, live 1s metrics ticker, and HTTP metrics dashboard."""
     threading.Thread(target=metrics_ticker, args=(manager, 1.0), name="MetricsTicker", daemon=True).start()
     start_metrics_http_server(manager, host=host, port=METRICS_HTTP_PORT)
 
@@ -243,20 +242,13 @@ def start_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
         print(f"[SERVER STARTED] Listening on {host}:{port}")
 
         while True:
-            # Blocks until a client completes the TCP 3-way handshake
             conn, addr = server_sock.accept()
-
-            # Spawn a dedicated thread per client so:
-            # 1. Accepting new clients is never delayed by an active client.
-            # 2. A slow or silent client never blocks messages between other clients.
-            # daemon=True allows the Python process to exit cleanly on Ctrl+C.
-            client_thread = threading.Thread(
+            threading.Thread(
                 target=handle_client,
                 args=(conn, addr, manager),
                 name=f"Client-{addr[0]}:{addr[1]}",
                 daemon=True,
-            )
-            client_thread.start()
+            ).start()
 
 
 if __name__ == "__main__":

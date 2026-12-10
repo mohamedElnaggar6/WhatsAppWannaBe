@@ -1,6 +1,8 @@
 <!DOCTYPE html>
 <html>
     <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
         <title>Fel Khabatha</title>
         <link rel="stylesheet" href="styles.css">
     </head>
@@ -27,13 +29,13 @@
                 <br>
                 <div id="call-status" class="chalk-typing hidden">Line taut: Cup &amp; wire call active...</div>
                 <h2 class="chat-header">Inmate Name:</h2>
-                <button id="cup-wire-call" class="chat-header">Cup & Wire Call</button>
+                <button id="cup-wire-call" class="chat-header">Cup &amp; Wire Call</button>
                 <button id="backBtn" class="chat-header">Back</button>
 
                 <div id="message-list"><div class="playing-card">Playing Card Messages</div></div>
                 <div class="chalk-typing">Chalk Tally Typing</div>
 
-                <input type="text" class="text-input">
+                <input type="text" class="text-input" placeholder="Write a message...">
                 <button id="submitBtn" type="submit">Send</button>
             </section>
 
@@ -45,8 +47,15 @@
                 <br>
                 <button id="backBttn">Back</button>
                 <button id="male-btn">Male</button><button id="female-btn">Female</button>
-                <input id="profile-name-input" type="text" class="text-input">
+                <input id="profile-name-input" type="text" class="text-input" placeholder="Enter inmate username...">
                 <div id="mugshot-placard" class="mugshot-box">Inmate: Unknown | #0000</div>
+                <label for="proto-select" class="folder-btn">
+                    Protocol:
+                    <select id="proto-select">
+                        <option value="json" selected>JSON</option>
+                        <option value="pipe">PIPE</option>
+                    </select>
+                </label>
                 <button id="save-profile" class="folder-btn">Save Profile</button>
             </section>
         </main>
