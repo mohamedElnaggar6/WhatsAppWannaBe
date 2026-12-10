@@ -10,3 +10,6 @@
 
 ## Project Structure
 <!-- TODO: Brief description of server/, client/, and tests/ modules -->
+
+## PDF
+- [Project Design & Performance Report (PDF)](docs/CSEN503_Report.pdf)
