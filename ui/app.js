@@ -33,6 +33,7 @@ let selectedGender = "Unspecified";
 let isOnWireCall = false;
 let reconnectTimer = null;
 let manualClose = false;
+let tcpBackendOnline = false;
 
 // Per-peer chat storage: { [peerName]: Array<{ text: string, outgoing: boolean }> }
 const conversations = {};
@@ -116,6 +117,13 @@ function recordAndDisplayMessage(peerName, displayLine, outgoing = false) {
     }
 }
 
+function clearReconnectTimer() {
+    if (reconnectTimer !== null) {
+        clearInterval(reconnectTimer);
+        reconnectTimer = null;
+    }
+}
+
 function sendLoginFrame() {
     if (!currentUser || !socket || socket.readyState !== WebSocket.OPEN) {
         return;
@@ -130,7 +138,7 @@ function sendLoginFrame() {
 }
 
 function flushOutbox() {
-    if (!socket || socket.readyState !== WebSocket.OPEN || !currentUser) {
+    if (!socket || socket.readyState !== WebSocket.OPEN || !currentUser || !tcpBackendOnline) {
         return;
     }
     while (pendingOutbox.length > 0) {
@@ -147,12 +155,8 @@ function scheduleReconnect() {
         return;
     }
     reconnectTimer = window.setInterval(() => {
-        if (manualClose) {
-            clearInterval(reconnectTimer);
-            reconnectTimer = null;
-            return;
-        }
-        if (!currentUser) {
+        if (manualClose || !currentUser) {
+            clearReconnectTimer();
             return;
         }
         if (!socket || socket.readyState === WebSocket.CLOSED) {
@@ -162,25 +166,23 @@ function scheduleReconnect() {
 }
 
 function openWebSocket() {
-    if (!currentUser) return;
+    if (!currentUser || manualClose) return;
 
     if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
         return;
     }
 
-    manualClose = false;
-    socket = new WebSocket(WS_URL);
+    const ws = new WebSocket(WS_URL);
+    socket = ws;
 
-    socket.addEventListener("open", () => {
-        if (reconnectTimer !== null) {
-            clearInterval(reconnectTimer);
-            reconnectTimer = null;
-        }
+    ws.addEventListener("open", () => {
+        if (socket !== ws) return;
+        clearReconnectTimer();
         sendLoginFrame();
-        flushOutbox();
     });
 
-    socket.addEventListener("message", (event) => {
+    ws.addEventListener("message", (event) => {
+        if (socket !== ws) return;
         const rawLine = String(event.data).trim();
         if (!rawLine) return;
 
@@ -188,7 +190,10 @@ function openWebSocket() {
             const parsed = JSON.parse(rawLine);
 
             if (parsed.type === "status") {
-                if (typeof parsed.message === "string" && !parsed.online) {
+                tcpBackendOnline = Boolean(parsed.online);
+                if (tcpBackendOnline) {
+                    flushOutbox();
+                } else if (typeof parsed.message === "string") {
                     appendSystemNotice(parsed.message);
                 }
                 return;
@@ -221,14 +226,21 @@ function openWebSocket() {
         }
     });
 
-    socket.addEventListener("close", () => {
+    ws.addEventListener("close", (event) => {
+        if (socket === ws) {
+            socket = null;
+        }
+        tcpBackendOnline = false;
         if (!manualClose) {
-            appendSystemNotice("Connection lost. Reconnecting automatically...");
+            const reasonText = event.reason ? ` (${event.reason})` : "";
+            appendSystemNotice(
+                `WebSocket closed (code ${event.code}, clean=${event.wasClean})${reasonText}. Reconnecting...`
+            );
             scheduleReconnect();
         }
     });
 
-    socket.addEventListener("error", () => {
+    ws.addEventListener("error", () => {
         if (!manualClose) {
             scheduleReconnect();
         }
@@ -240,12 +252,15 @@ function connectAndLogin(username) {
     if (!cleanName) return;
 
     currentUser = cleanName;
-    if (socket && socket.readyState !== WebSocket.CLOSED) {
-        manualClose = true;
-        socket.close();
-        socket = null;
-    }
     manualClose = false;
+    tcpBackendOnline = false;
+
+    if (socket && socket.readyState !== WebSocket.CLOSED) {
+        const oldSocket = socket;
+        socket = null;
+        oldSocket.close(1000, "Re-logging in");
+    }
+
     openWebSocket();
     scheduleReconnect();
 }
@@ -279,12 +294,17 @@ function sendChatMessage(recipient, text) {
 
     recordAndDisplayMessage(cleanRecipient, `You -> ${cleanRecipient}: ${cleanText}`, true);
 
-    if (socket && socket.readyState === WebSocket.OPEN) {
+    const wsReady = socket && socket.readyState === WebSocket.OPEN;
+    if (wsReady && tcpBackendOnline) {
         socket.send(JSON.stringify(packet) + "\n");
     } else {
         pendingOutbox.push(packet);
-        appendSystemNotice("Offline — message queued and will send automatically on reconnect.");
-        scheduleReconnect();
+        const stateLabel = !wsReady ? "WebSocket not open" : "TCP backend connecting";
+        appendSystemNotice(`${stateLabel} — message queued and will send on reconnect.`);
+        if (!wsReady) {
+            openWebSocket();
+            scheduleReconnect();
+        }
     }
 }
 
@@ -407,10 +427,10 @@ cupWireCall.addEventListener("click", function () {
     }
 });
 
-// Re-check connection immediately when a phone browser regains network focus/visibility
+// Re-check connection immediately when a browser regains network focus/visibility
 document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "visible" && currentUser && !manualClose) {
-        if (!socket || socket.readyState !== WebSocket.OPEN) {
+        if (!socket || socket.readyState === WebSocket.CLOSED) {
             openWebSocket();
         }
     }

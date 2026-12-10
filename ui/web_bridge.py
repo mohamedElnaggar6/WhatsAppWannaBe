@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import http.server
 import json
+import mimetypes
 import os
 import socket
 import struct
@@ -20,8 +20,8 @@ from server.protocol import (
     encodeMessage,
 )
 
-# HTTP/WebSocket bridge listens on all interfaces so phones on the same Wi-Fi/hotspot
-# can load the UI and connect via WebSocket using the laptop's IPv4 address.
+# Listen on all interfaces so phones on the same Wi-Fi/hotspot can load the UI
+# and open WebSocket connections using the laptop's IPv4 address.
 WEB_HOST = "0.0.0.0"
 WEB_PORT = 8080
 
@@ -44,6 +44,7 @@ CONTENT_TYPES = {
     ".json": "application/json; charset=utf-8",
     ".svg": "image/svg+xml",
     ".png": "image/png",
+    ".ico": "image/x-icon",
 }
 
 
@@ -124,9 +125,9 @@ def send_ws_pong(sock: socket.socket, payload: bytes = b"") -> None:
 
 class TcpSessionBridge:
     """
-    Bridges one phone browser WebSocket session to a persistent TCP connection
+    Bridges one browser WebSocket session to a persistent TCP connection
     against `server/main.py`, handling LOGIN, PIPE/JSON encoding, heartbeats,
-    and automatic reconnects after airplane mode.
+    and automatic reconnects.
     """
 
     def __init__(self, ws_conn: socket.socket, tcp_host: str = TCP_HOST, tcp_port: int = TCP_PORT) -> None:
@@ -135,6 +136,7 @@ class TcpSessionBridge:
         self.tcp_port = tcp_port
 
         self._lock = threading.Lock()
+        self._ws_send_lock = threading.Lock()
         self._tcp_sock: socket.socket | None = None
         self._tcp_connected = False
         self._closed = False
@@ -151,8 +153,10 @@ class TcpSessionBridge:
                 return
             ws = self.ws_conn
         try:
-            send_ws_text(ws, json.dumps(event_obj, ensure_ascii=False))
-        except OSError:
+            with self._ws_send_lock:
+                send_ws_text(ws, json.dumps(event_obj, ensure_ascii=False))
+        except OSError as exc:
+            print(f"[WEB BRIDGE] WS send failed: {exc}", flush=True)
             self.close()
 
     def set_identity(self, username: str, proto: str) -> None:
@@ -174,7 +178,8 @@ class TcpSessionBridge:
             try:
                 login_msg = ChatMessage(proto=active_proto, msg_type="login", sender=active_user)
                 tcp_sock.sendall(encodeMessage(login_msg, target_proto=active_proto))
-            except OSError:
+            except (OSError, ProtocolError, TypeError) as exc:
+                print(f"[WEB BRIDGE] Login send failed for {active_user}: {exc}", flush=True)
                 self._drop_tcp("login send failed")
 
     def _drop_tcp(self, reason: str = "") -> None:
@@ -197,6 +202,7 @@ class TcpSessionBridge:
                 pass
 
         if not closed and was_up:
+            print(f"[WEB BRIDGE] TCP dropped ({reason or 'offline'}) for user={self.username}", flush=True)
             self.send_ui({
                 "type": "status",
                 "online": False,
@@ -210,7 +216,7 @@ class TcpSessionBridge:
         while not self._closed:
             time.sleep(HEARTBEAT_INTERVAL)
             with self._lock:
-                if self._tcp_sock is not sock or not self._tcp_connected:
+                if self._closed or self._tcp_sock is not sock or not self._tcp_connected:
                     return
             try:
                 sock.sendall(b"PING\n")
@@ -258,8 +264,8 @@ class TcpSessionBridge:
                         })
         except TimeoutError:
             self._drop_tcp("TCP heartbeat timeout")
-        except OSError:
-            self._drop_tcp("TCP socket error")
+        except OSError as exc:
+            self._drop_tcp(f"TCP socket error: {exc}")
 
     def _connect_tcp_once(self) -> bool:
         """Connect to server/main.py and send LOGIN if a username is already set."""
@@ -300,6 +306,7 @@ class TcpSessionBridge:
                 daemon=True,
             ).start()
 
+            print(f"[WEB BRIDGE] TCP connected -> {self.tcp_host}:{self.tcp_port} (user={username}, proto={proto})", flush=True)
             self.send_ui({
                 "type": "status",
                 "online": True,
@@ -308,7 +315,8 @@ class TcpSessionBridge:
                 "message": f"Connected to TCP server ({proto.upper()})",
             })
             return True
-        except OSError:
+        except (OSError, ProtocolError, TypeError) as exc:
+            print(f"[WEB BRIDGE] TCP connect failed: {exc}", flush=True)
             try:
                 sock.close()
             except OSError:
@@ -357,16 +365,17 @@ class TcpSessionBridge:
         if msg_id:
             kwargs["msg_id"] = msg_id
 
-        msg = ChatMessage(**kwargs)
         try:
+            msg = ChatMessage(**kwargs)
             sock.sendall(encodeMessage(msg, target_proto=proto))
             return True
-        except OSError:
+        except (OSError, ProtocolError, TypeError) as exc:
+            print(f"[WEB BRIDGE] Chat send failed ({sender} -> {clean_to}): {exc}", flush=True)
             self._drop_tcp("send failed")
             return False
 
     def start(self) -> None:
-        """Start background TCP supervisor and read WebSocket frames from the phone."""
+        """Start background TCP supervisor and read WebSocket frames from the client."""
         threading.Thread(
             target=self._tcp_supervisor_loop,
             name="BridgeTcpSupervisor",
@@ -377,9 +386,11 @@ class TcpSessionBridge:
             while not self._closed:
                 opcode, payload = read_ws_frame(self.ws_conn)
                 if opcode == 0x8:  # Close frame
+                    print("[WEB BRIDGE] WS close frame received", flush=True)
                     break
                 if opcode == 0x9:  # Ping frame
-                    send_ws_pong(self.ws_conn, payload)
+                    with self._ws_send_lock:
+                        send_ws_pong(self.ws_conn, payload)
                     continue
                 if opcode not in (0x1, 0x2):
                     continue
@@ -387,6 +398,7 @@ class TcpSessionBridge:
                 raw_text = payload.decode("utf-8", errors="replace").strip()
                 if not raw_text:
                     continue
+                print(f"[WEB BRIDGE] WS rx: {raw_text}", flush=True)
 
                 for line in raw_text.splitlines():
                     line = line.strip()
@@ -422,8 +434,8 @@ class TcpSessionBridge:
                                     "online": False,
                                     "message": "TCP backend offline; message not relayed yet.",
                                 })
-        except (OSError, ConnectionResetError, TimeoutError, WebSocketError):
-            pass
+        except Exception as exc:
+            print(f"[WEB BRIDGE] WS loop ended with exception: {type(exc).__name__}: {exc}", flush=True)
         finally:
             self.close()
 
@@ -436,71 +448,162 @@ class TcpSessionBridge:
             tcp_sock = self._tcp_sock
             self._tcp_sock = None
             ws_sock = self.ws_conn
+            self.ws_conn = None  # type: ignore[assignment]
 
         self._reconnect_event.set()
         if tcp_sock is not None:
             try:
+                tcp_sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
                 tcp_sock.close()
             except OSError:
                 pass
-        try:
-            ws_sock.close()
-        except OSError:
-            pass
+        if ws_sock is not None:
+            try:
+                ws_sock.close()
+            except OSError:
+                pass
 
 
-class BridgeHttpHandler(http.server.SimpleHTTPRequestHandler):
-    """Serves static files from `ui/` and upgrades `/ws` requests to WebSockets."""
+def _read_http_request(conn: socket.socket) -> tuple[str, str, dict[str, str]] | None:
+    """Read raw HTTP request line and headers up to CRLFCRLF."""
+    conn.settimeout(5.0)
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf:
+        chunk = conn.recv(2048)
+        if not chunk:
+            return None
+        buf.extend(chunk)
+        if len(buf) > 32768:
+            return None
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, directory=UI_DIR, **kwargs)
+    header_end = buf.find(b"\r\n\r\n")
+    header_text = buf[:header_end].decode("iso-8859-1", errors="replace")
+    lines = header_text.split("\r\n")
+    if not lines or not lines[0]:
+        return None
 
-    def guess_type(self, path: str) -> str:
-        _, ext = os.path.splitext(path.lower())
-        if ext in CONTENT_TYPES:
-            return CONTENT_TYPES[ext]
-        return super().guess_type(path)
+    parts = lines[0].split(" ")
+    if len(parts) < 2:
+        return None
 
-    def do_GET(self) -> None:
-        parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/ws":
-            self._handle_websocket_upgrade()
-            return
-        if parsed.path == "/":
-            self.path = "/index.html"
-        super().do_GET()
+    method = parts[0].upper()
+    raw_target = parts[1]
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
 
-    def _handle_websocket_upgrade(self) -> None:
-        upgrade = self.headers.get("Upgrade", "").lower()
-        ws_key = self.headers.get("Sec-WebSocket-Key", "").strip()
-        if upgrade != "websocket" or not ws_key:
-            self.send_error(400, "Expected WebSocket upgrade request")
-            return
+    return method, raw_target, headers
 
-        accept_key = _compute_accept_key(ws_key)
-        response_lines = [
-            "HTTP/1.1 101 Switching Protocols",
-            "Upgrade: websocket",
-            "Connection: Upgrade",
-            f"Sec-WebSocket-Accept: {accept_key}",
-            "\r\n",
-        ]
-        self.connection.sendall("\r\n".join(response_lines[:-1]).encode("ascii") + b"\r\n")
 
-        # Hand off the underlying client socket to a long-lived session bridge.
-        # Keep the socket non-blocking-free by clearing HTTP handler timeout.
-        self.connection.settimeout(None)
-        self.close_connection = True
-        bridge = TcpSessionBridge(self.connection, tcp_host=TCP_HOST, tcp_port=TCP_PORT)
-        bridge.start()
+def _guess_content_type(file_path: str) -> str:
+    _, ext = os.path.splitext(file_path.lower())
+    if ext in CONTENT_TYPES:
+        return CONTENT_TYPES[ext]
+    guessed, _ = mimetypes.guess_type(file_path)
+    return guessed or "application/octet-stream"
 
-    def log_message(self, format: str, *args: object) -> None:
+
+def _serve_static_file(conn: socket.socket, raw_target: str) -> None:
+    parsed = urllib.parse.urlparse(raw_target)
+    rel_path = urllib.parse.unquote(parsed.path)
+    if rel_path in ("", "/"):
+        rel_path = "/index.html"
+
+    # Prevent path traversal outside UI_DIR
+    clean_rel = os.path.normpath(rel_path).lstrip("\\/")
+    full_path = os.path.abspath(os.path.join(UI_DIR, clean_rel))
+    ui_root = os.path.abspath(UI_DIR)
+    if not full_path.startswith(ui_root + os.sep) and full_path != ui_root:
+        body = b"403 Forbidden"
+        resp = (
+            f"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n"
+            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        ).encode("ascii") + body
+        conn.sendall(resp)
         return
 
+    if not os.path.isfile(full_path):
+        body = b"404 Not Found"
+        resp = (
+            f"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n"
+            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        ).encode("ascii") + body
+        conn.sendall(resp)
+        return
 
-class ThreadedBridgeHTTPServer(http.server.ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
+    with open(full_path, "rb") as f:
+        body = f.read()
+
+    ctype = _guess_content_type(full_path)
+    headers = (
+        f"HTTP/1.1 200 OK\r\n"
+        f"Content-Type: {ctype}\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        f"Cache-Control: no-store\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode("ascii")
+    conn.sendall(headers + body)
+
+
+def _handle_client_socket(conn: socket.socket, addr: tuple[str, int]) -> None:
+    try:
+        req = _read_http_request(conn)
+        if req is None:
+            conn.close()
+            return
+
+        method, raw_target, headers = req
+        parsed = urllib.parse.urlparse(raw_target)
+
+        if method == "GET" and parsed.path == "/ws":
+            upgrade = headers.get("upgrade", "").lower()
+            ws_key = headers.get("sec-websocket-key", "").strip()
+            if upgrade != "websocket" or not ws_key:
+                body = b"400 Bad Request"
+                conn.sendall(
+                    f"HTTP/1.1 400 Bad Request\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + body
+                )
+                conn.close()
+                return
+
+            print(f"[WEB BRIDGE] WS upgrade request from {addr}", flush=True)
+            accept_key = _compute_accept_key(ws_key)
+            handshake = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept_key}\r\n"
+                "\r\n"
+            ).encode("ascii")
+            conn.sendall(handshake)
+            conn.settimeout(None)
+
+            bridge = TcpSessionBridge(conn, tcp_host=TCP_HOST, tcp_port=TCP_PORT)
+            bridge.start()
+            return
+
+        if method in ("GET", "HEAD"):
+            _serve_static_file(conn, raw_target)
+            conn.close()
+            return
+
+        body = b"405 Method Not Allowed"
+        conn.sendall(
+            f"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+            + body
+        )
+        conn.close()
+    except OSError:
+        try:
+            conn.close()
+        except OSError:
+            pass
 
 
 def _detect_local_ips() -> list[str]:
@@ -518,20 +621,44 @@ def _detect_local_ips() -> list[str]:
 
 
 def run_bridge(host: str = WEB_HOST, port: int = WEB_PORT) -> None:
-    """Start the HTTP static + WebSocket bridge server."""
-    server = ThreadedBridgeHTTPServer((host, port), BridgeHttpHandler)
+    """Start the HTTP static + WebSocket bridge server using raw sockets."""
     ips = _detect_local_ips()
-    print(f"[WEB BRIDGE] Serving ui/ on http://127.0.0.1:{port}")
+    print(f"[WEB BRIDGE] Serving ui/ on http://127.0.0.1:{port}", flush=True)
     for ip in ips:
         if ip != "127.0.0.1":
-            print(f"[WEB BRIDGE] Phone URL: http://{ip}:{port}")
-    print(f"[WEB BRIDGE] Forwarding WebSocket sessions -> TCP {TCP_HOST}:{TCP_PORT}")
+            print(f"[WEB BRIDGE] Phone URL: http://{ip}:{port}", flush=True)
+    print(f"[WEB BRIDGE] Forwarding WebSocket sessions -> TCP {TCP_HOST}:{TCP_PORT}", flush=True)
+
+    stop_event = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((host, port))
+    srv.listen(64)
+    srv.settimeout(1.0)
+
     try:
-        server.serve_forever()
+        while not stop_event.is_set():
+            try:
+                conn, addr = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+
+            threading.Thread(
+                target=_handle_client_socket,
+                args=(conn, addr),
+                name=f"BridgeConn-{addr[0]}:{addr[1]}",
+                daemon=True,
+            ).start()
     except KeyboardInterrupt:
-        print("\n[WEB BRIDGE] Shutting down...")
+        print("\n[WEB BRIDGE] Shutting down...", flush=True)
     finally:
-        server.server_close()
+        stop_event.set()
+        try:
+            srv.close()
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":
