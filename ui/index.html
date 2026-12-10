@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html>
+    <head>
+        <title>Fel Khabatha</title>
+        <link rel="stylesheet" href="styles.css">
+    </head>
+    <body>
+        <main class="phone-frame">
+            <!-- Prisoner folder home menu-->
+            <section
+                id="home-view" class="screen">
+                <!-- App name, logo, open chat, create chat, edit profile buttons -->
+                <h1 class="folder-title">Fel Khabatha</h1>
+                <p class="classified-stamp">Classified</p>
+                <button id="open-chat" class="folder-btn">Open Chat</button>
+                <button id="create-chat" class="folder-btn">Create Chat</button>
+                <button id="edit-profile" class="folder-btn">Edit Profile</button>
+            </section>
+
+            <!-- Inmate case file (chat log + call + cards + chalk typing) -->
+            <section
+                id="chat-view" class="screen hidden">
+                <!-- Header (back ,inmate, name, cup&wire call icon) -->
+                <!-- Message list (playing cards) + chalk days inside typing indicator -->
+                <!-- Bottom input bar + Send button -->
+                <hr>
+                <br>
+                <div id="call-status" class="chalk-typing hidden">Line taut: Cup &amp; wire call active...</div>
+                <h2 class="chat-header">Inmate Name:</h2>
+                <button id="cup-wire-call" class="chat-header">Cup & Wire Call</button>
+                <button id="backBtn" class="chat-header">Back</button>
+
+                <div id="message-list"><div class="playing-card">Playing Card Messages</div></div>
+                <div class="chalk-typing">Chalk Tally Typing</div>
+
+                <input type="text" class="text-input">
+                <button id="submitBtn" type="submit">Send</button>
+            </section>
+
+            <!-- Prisoner profile (male/female, name tag, phone # mugshot-->
+            <section
+                id="profile-view" class="screen hidden">
+                <!-- gender choice, name tag, mugshot placard with phone number -->
+                <hr>
+                <br>
+                <button id="backBttn">Back</button>
+                <button id="male-btn">Male</button><button id="female-btn">Female</button>
+                <input id="profile-name-input" type="text" class="text-input">
+                <div id="mugshot-placard" class="mugshot-box">Inmate: Unknown | #0000</div>
+                <button id="save-profile" class="folder-btn">Save Profile</button>
+            </section>
+        </main>
+        <script src="app.js"></script>
+    </body>
+</html>
