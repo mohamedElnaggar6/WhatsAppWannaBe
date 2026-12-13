@@ -20,12 +20,9 @@ from server.protocol import (
     encodeMessage,
 )
 
-# Listen on all interfaces so phones on the same Wi-Fi/hotspot can load the UI
-# and open WebSocket connections using the laptop's IPv4 address.
 WEB_HOST = "0.0.0.0"
 WEB_PORT = 8080
 
-# Backend TCP server (server/main.py) runs locally on the same machine.
 TCP_HOST = "127.0.0.1"
 TCP_PORT = 5000
 
@@ -35,6 +32,8 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 RECV_BUFFER_SIZE = 4096
 HEARTBEAT_INTERVAL = 2.0
 SOCKET_READ_TIMEOUT = 4.5
+WS_PING_INTERVAL = 2.0
+WS_READ_TIMEOUT = 5.0
 RECONNECT_DELAY = 1.5
 
 CONTENT_TYPES = {
@@ -47,19 +46,22 @@ CONTENT_TYPES = {
     ".ico": "image/x-icon",
 }
 
+# Ensures a newer browser tab/reconnect for `username` cleanly retires any stale bridge
+# instead of two bridges fighting over the same TCP login on `server/main.py`.
+_ACTIVE_BRIDGES_LOCK = threading.Lock()
+_ACTIVE_BRIDGES: dict[str, "TcpSessionBridge"] = {}
+
 
 class WebSocketError(Exception):
     """Raised on malformed or unsupported WebSocket frames."""
 
 
 def _compute_accept_key(sec_ws_key: str) -> str:
-    """Compute Sec-WebSocket-Accept per RFC 6455."""
     digest = hashlib.sha1((sec_ws_key.strip() + WS_GUID).encode("ascii")).digest()
     return base64.b64encode(digest).decode("ascii")
 
 
 def _recv_exact(sock: socket.socket, length: int) -> bytes:
-    """Read exactly `length` bytes from a socket or raise ConnectionResetError/TimeoutError."""
     chunks: list[bytes] = []
     remaining = length
     while remaining > 0:
@@ -72,10 +74,6 @@ def _recv_exact(sock: socket.socket, length: int) -> bytes:
 
 
 def read_ws_frame(sock: socket.socket) -> tuple[int, bytes]:
-    """
-    Read a single RFC 6455 WebSocket frame from `sock`.
-    Returns `(opcode, payload_bytes)`.
-    """
     header = _recv_exact(sock, 2)
     b1, b2 = header[0], header[1]
     opcode = b1 & 0x0F
@@ -100,7 +98,6 @@ def read_ws_frame(sock: socket.socket) -> tuple[int, bytes]:
 
 
 def send_ws_text(sock: socket.socket, text: str) -> None:
-    """Send an unmasked RFC 6455 text frame (opcode 0x1) to a browser client."""
     payload = text.encode("utf-8")
     length = len(payload)
     header = bytearray([0x81])  # FIN=1, opcode=1 (text)
@@ -117,19 +114,17 @@ def send_ws_text(sock: socket.socket, text: str) -> None:
     sock.sendall(bytes(header) + payload)
 
 
+def send_ws_ping(sock: socket.socket, payload: bytes = b"hb") -> None:
+    header = bytearray([0x89, len(payload)])  # FIN=1, opcode=9 (ping)
+    sock.sendall(bytes(header) + payload)
+
+
 def send_ws_pong(sock: socket.socket, payload: bytes = b"") -> None:
-    """Reply to a browser WebSocket ping frame (opcode 0x9) with pong (0xA)."""
-    header = bytearray([0x8A, len(payload)])
+    header = bytearray([0x8A, len(payload)])  # FIN=1, opcode=10 (pong)
     sock.sendall(bytes(header) + payload)
 
 
 class TcpSessionBridge:
-    """
-    Bridges one browser WebSocket session to a persistent TCP connection
-    against `server/main.py`, handling LOGIN, PIPE/JSON encoding, heartbeats,
-    and automatic reconnects.
-    """
-
     def __init__(self, ws_conn: socket.socket, tcp_host: str = TCP_HOST, tcp_port: int = TCP_PORT) -> None:
         self.ws_conn = ws_conn
         self.tcp_host = tcp_host
@@ -143,11 +138,12 @@ class TcpSessionBridge:
         self._reconnect_event = threading.Event()
 
         self.username: str | None = None
+        self.password: str | None = None
         self.proto: str = "json"
         self._seen_msg_ids: set[str] = set()
+        self._joined_groups: set[str] = set()
 
     def send_ui(self, event_obj: dict[str, Any]) -> None:
-        """Push a JSON status/message event to the browser over WebSocket."""
         with self._lock:
             if self._closed:
                 return
@@ -159,31 +155,118 @@ class TcpSessionBridge:
             print(f"[WEB BRIDGE] WS send failed: {exc}", flush=True)
             self.close()
 
-    def set_identity(self, username: str, proto: str) -> None:
-        """Store or update the user's login name and wire protocol ('pipe' or 'json')."""
+    def _ws_heartbeat_loop(self) -> None:
+        """Send WebSocket Ping frames every 2s so airplane-mode phones time out in ~5s."""
+        while not self._closed:
+            time.sleep(WS_PING_INTERVAL)
+            with self._lock:
+                if self._closed or self.ws_conn is None:
+                    return
+                ws = self.ws_conn
+            try:
+                with self._ws_send_lock:
+                    send_ws_ping(ws)
+            except OSError:
+                self.close()
+                return
+
+    def set_identity(self, username: str, proto: str, password: str | None = None) -> None:
         clean_user = username.strip().lower()
         clean_proto = proto.strip().lower()
         if clean_proto not in ("pipe", "json"):
             clean_proto = "json"
 
+        if clean_user:
+            stale_bridge: TcpSessionBridge | None = None
+            with _ACTIVE_BRIDGES_LOCK:
+                prev = _ACTIVE_BRIDGES.get(clean_user)
+                if prev is not None and prev is not self:
+                    stale_bridge = prev
+                _ACTIVE_BRIDGES[clean_user] = self
+            if stale_bridge is not None:
+                print(f"[WEB BRIDGE] Retiring superseded WS session for user={clean_user}", flush=True)
+                stale_bridge.close()
+
         with self._lock:
+            if self._closed:
+                return
             self.username = clean_user or self.username
+            if password is not None:
+                self.password = password
             self.proto = clean_proto
             tcp_sock = self._tcp_sock
             is_up = self._tcp_connected
             active_user = self.username
+            active_pwd = self.password
             active_proto = self.proto
+            groups_snapshot = sorted(self._joined_groups)
 
         if active_user and is_up and tcp_sock is not None:
             try:
-                login_msg = ChatMessage(proto=active_proto, msg_type="login", sender=active_user)
+                login_msg = ChatMessage(
+                    proto=active_proto,
+                    msg_type="login",
+                    sender=active_user,
+                    password=active_pwd,
+                )
                 tcp_sock.sendall(encodeMessage(login_msg, target_proto=active_proto))
+                for gid in groups_snapshot:
+                    join_msg = ChatMessage(
+                        proto=active_proto,
+                        msg_type="join",
+                        sender=active_user,
+                        group_id=gid,
+                    )
+                    tcp_sock.sendall(encodeMessage(join_msg, target_proto=active_proto))
             except (OSError, ProtocolError, TypeError) as exc:
-                print(f"[WEB BRIDGE] Login send failed for {active_user}: {exc}", flush=True)
+                print(f"[WEB BRIDGE] Login/group sync send failed for {active_user}: {exc}", flush=True)
                 self._drop_tcp("login send failed")
 
+    def send_register_frame(self, username: str, password: str, proto: str | None = None) -> bool:
+        clean_user = username.strip().lower()
+        clean_proto = (proto or self.proto or "json").strip().lower()
+        if clean_proto not in ("pipe", "json"):
+            clean_proto = "json"
+        if not clean_user:
+            return False
+
+        stale_bridge: TcpSessionBridge | None = None
+        with _ACTIVE_BRIDGES_LOCK:
+            prev = _ACTIVE_BRIDGES.get(clean_user)
+            if prev is not None and prev is not self:
+                stale_bridge = prev
+            _ACTIVE_BRIDGES[clean_user] = self
+        if stale_bridge is not None:
+            stale_bridge.close()
+
+        with self._lock:
+            if self._closed:
+                return False
+            self.username = clean_user
+            self.password = password
+            self.proto = clean_proto
+            sock = self._tcp_sock
+            is_up = self._tcp_connected
+
+        if not is_up or sock is None:
+            return False
+
+        try:
+            reg_msg = ChatMessage(
+                proto=clean_proto,
+                msg_type="register",
+                sender=clean_user,
+                password=password,
+            )
+            sock.sendall(encodeMessage(reg_msg, target_proto=clean_proto))
+            return True
+        except (OSError, ProtocolError, TypeError) as exc:
+            print(f"[WEB BRIDGE] Register send failed for {clean_user}: {exc}", flush=True)
+            self._drop_tcp("register send failed")
+            return False
+
+
     def _drop_tcp(self, reason: str = "") -> None:
-        """Close the current TCP socket and trigger background reconnect."""
         with self._lock:
             was_up = self._tcp_connected
             self._tcp_connected = False
@@ -212,7 +295,6 @@ class TcpSessionBridge:
             self._reconnect_event.set()
 
     def _tcp_heartbeat_loop(self, sock: socket.socket) -> None:
-        """Send periodic PING frames so dead/airplane-mode TCP sockets time out quickly."""
         while not self._closed:
             time.sleep(HEARTBEAT_INTERVAL)
             with self._lock:
@@ -225,7 +307,6 @@ class TcpSessionBridge:
                 return
 
     def _tcp_reader_loop(self, sock: socket.socket) -> None:
-        """Read framed messages from the TCP server and forward them to the browser."""
         frame_buf = FrameBuffer()
         try:
             while not self._closed:
@@ -243,6 +324,17 @@ class TcpSessionBridge:
                 for line in lines:
                     if line == "PONG":
                         continue
+
+                    # Server sends `auth` and `history` payloads as JSON lines
+                    if line.lstrip().startswith("{"):
+                        try:
+                            raw_obj = json.loads(line)
+                            if isinstance(raw_obj, dict) and raw_obj.get("type") in ("auth", "history"):
+                                self.send_ui(raw_obj)
+                                continue
+                        except json.JSONDecodeError:
+                            pass
+
                     try:
                         msg = decodeMessage(line)
                     except ProtocolError:
@@ -262,18 +354,33 @@ class TcpSessionBridge:
                             "text": msg.payload,
                             "proto": msg.proto,
                         })
+                    elif msg.msg_type == "grp_msg":
+                        with self._lock:
+                            if msg.msg_id in self._seen_msg_ids:
+                                continue
+                            self._seen_msg_ids.add(msg.msg_id)
+
+                        self.send_ui({
+                            "type": "grp_msg",
+                            "id": msg.msg_id,
+                            "from": msg.sender,
+                            "group": msg.group_id,
+                            "text": msg.payload,
+                            "proto": msg.proto,
+                        })
         except TimeoutError:
             self._drop_tcp("TCP heartbeat timeout")
         except OSError as exc:
             self._drop_tcp(f"TCP socket error: {exc}")
 
     def _connect_tcp_once(self) -> bool:
-        """Connect to server/main.py and send LOGIN if a username is already set."""
         with self._lock:
             if self._closed:
                 return False
             username = self.username
+            password = self.password
             proto = self.proto
+            groups_snapshot = sorted(self._joined_groups)
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(2.5)
@@ -282,8 +389,21 @@ class TcpSessionBridge:
             sock.settimeout(SOCKET_READ_TIMEOUT)
 
             if username:
-                login_msg = ChatMessage(proto=proto, msg_type="login", sender=username)
+                login_msg = ChatMessage(
+                    proto=proto,
+                    msg_type="login",
+                    sender=username,
+                    password=password,
+                )
                 sock.sendall(encodeMessage(login_msg, target_proto=proto))
+                for gid in groups_snapshot:
+                    join_msg = ChatMessage(
+                        proto=proto,
+                        msg_type="join",
+                        sender=username,
+                        group_id=gid,
+                    )
+                    sock.sendall(encodeMessage(join_msg, target_proto=proto))
 
             with self._lock:
                 if self._closed:
@@ -324,7 +444,6 @@ class TcpSessionBridge:
             return False
 
     def _tcp_supervisor_loop(self) -> None:
-        """Keep the backend TCP connection alive and reconnect automatically."""
         self._connect_tcp_once()
         while not self._closed:
             self._reconnect_event.wait(timeout=1.0)
@@ -341,7 +460,6 @@ class TcpSessionBridge:
                 time.sleep(RECONNECT_DELAY)
 
     def send_chat_message(self, recipient: str, text: str, msg_id: str | None = None) -> bool:
-        """Encode and send a chat message over the active TCP connection."""
         clean_to = recipient.strip().lower()
         if not clean_to or not text:
             return False
@@ -374,11 +492,79 @@ class TcpSessionBridge:
             self._drop_tcp("send failed")
             return False
 
+    def send_group_join(self, group_id: str) -> bool:
+        clean_group = group_id.strip().lower()
+        if not clean_group:
+            return False
+
+        with self._lock:
+            self._joined_groups.add(clean_group)
+            sender = self.username or "anonymous"
+            proto = self.proto
+            sock = self._tcp_sock
+            is_up = self._tcp_connected
+
+        if not is_up or sock is None:
+            return False
+
+        try:
+            msg = ChatMessage(
+                proto=proto,
+                msg_type="join",
+                sender=sender,
+                group_id=clean_group,
+            )
+            sock.sendall(encodeMessage(msg, target_proto=proto))
+            return True
+        except (OSError, ProtocolError, TypeError) as exc:
+            print(f"[WEB BRIDGE] Group join failed ({sender} -> {clean_group}): {exc}", flush=True)
+            self._drop_tcp("join send failed")
+            return False
+
+    def send_group_message(self, group_id: str, text: str, msg_id: str | None = None) -> bool:
+        clean_group = group_id.strip().lower()
+        if not clean_group or not text:
+            return False
+
+        with self._lock:
+            self._joined_groups.add(clean_group)
+            sender = self.username or "anonymous"
+            proto = self.proto
+            sock = self._tcp_sock
+            is_up = self._tcp_connected
+
+        if not is_up or sock is None:
+            return False
+
+        kwargs: dict[str, Any] = {
+            "proto": proto,
+            "msg_type": "grp_msg",
+            "sender": sender,
+            "payload": text,
+            "group_id": clean_group,
+        }
+        if msg_id:
+            kwargs["msg_id"] = msg_id
+
+        try:
+            msg = ChatMessage(**kwargs)
+            sock.sendall(encodeMessage(msg, target_proto=proto))
+            return True
+        except (OSError, ProtocolError, TypeError) as exc:
+            print(f"[WEB BRIDGE] Group send failed ({sender} -> {clean_group}): {exc}", flush=True)
+            self._drop_tcp("grp_msg send failed")
+            return False
+
     def start(self) -> None:
-        """Start background TCP supervisor and read WebSocket frames from the client."""
+        self.ws_conn.settimeout(WS_READ_TIMEOUT)
         threading.Thread(
             target=self._tcp_supervisor_loop,
             name="BridgeTcpSupervisor",
+            daemon=True,
+        ).start()
+        threading.Thread(
+            target=self._ws_heartbeat_loop,
+            name="BridgeWsPing",
             daemon=True,
         ).start()
 
@@ -391,6 +577,8 @@ class TcpSessionBridge:
                 if opcode == 0x9:  # Ping frame
                     with self._ws_send_lock:
                         send_ws_pong(self.ws_conn, payload)
+                    continue
+                if opcode == 0xA:  # Pong frame (keeps WS_READ_TIMEOUT alive)
                     continue
                 if opcode not in (0x1, 0x2):
                     continue
@@ -410,11 +598,39 @@ class TcpSessionBridge:
                         continue
 
                     mtype = str(data.get("type", "")).strip().lower()
-                    if mtype == "login":
+                    if mtype == "register":
                         user = str(data.get("from", "")).strip().lower()
                         proto = str(data.get("proto", self.proto)).strip().lower()
+                        pwd = data.get("password")
+                        pwd_str = pwd if isinstance(pwd, str) else ""
                         if user:
-                            self.set_identity(user, proto)
+                            sent = self.send_register_frame(user, pwd_str, proto=proto)
+                            if not sent:
+                                self.send_ui({
+                                    "type": "auth",
+                                    "action": "register",
+                                    "ok": False,
+                                    "user": user,
+                                    "error": "TCP backend offline; registration not sent yet.",
+                                })
+                    elif mtype == "login":
+                        user = str(data.get("from", "")).strip().lower()
+                        proto = str(data.get("proto", self.proto)).strip().lower()
+                        pwd = data.get("password")
+                        if user:
+                            self.set_identity(
+                                user,
+                                proto,
+                                password=pwd if isinstance(pwd, str) else None,
+                            )
+                    elif mtype == "join":
+                        sender = str(data.get("from", "")).strip().lower()
+                        proto = str(data.get("proto", self.proto)).strip().lower()
+                        if sender:
+                            self.set_identity(sender, proto)
+                        gid = str(data.get("group", "")).strip().lower()
+                        if gid:
+                            self.send_group_join(gid)
                     elif mtype == "msg":
                         sender = str(data.get("from", "")).strip().lower()
                         proto = str(data.get("proto", self.proto)).strip().lower()
@@ -434,13 +650,33 @@ class TcpSessionBridge:
                                     "online": False,
                                     "message": "TCP backend offline; message not relayed yet.",
                                 })
+                    elif mtype == "grp_msg":
+                        sender = str(data.get("from", "")).strip().lower()
+                        proto = str(data.get("proto", self.proto)).strip().lower()
+                        if sender:
+                            self.set_identity(sender, proto)
+                        gid = str(data.get("group", "")).strip().lower()
+                        text = data.get("text", "")
+                        if gid and isinstance(text, str) and text != "":
+                            sent = self.send_group_message(
+                                group_id=gid,
+                                text=text,
+                                msg_id=str(data["id"]) if data.get("id") else None,
+                            )
+                            if not sent:
+                                self.send_ui({
+                                    "type": "status",
+                                    "online": False,
+                                    "message": "TCP backend offline; group message not relayed yet.",
+                                })
+        except TimeoutError:
+            print(f"[WEB BRIDGE] WS ping timeout (airplane mode / link lost) for user={self.username}", flush=True)
         except Exception as exc:
             print(f"[WEB BRIDGE] WS loop ended with exception: {type(exc).__name__}: {exc}", flush=True)
         finally:
             self.close()
 
     def close(self) -> None:
-        """Shut down both the WebSocket and backend TCP socket cleanly."""
         with self._lock:
             if self._closed:
                 return
@@ -449,6 +685,12 @@ class TcpSessionBridge:
             self._tcp_sock = None
             ws_sock = self.ws_conn
             self.ws_conn = None  # type: ignore[assignment]
+            uname = self.username
+
+        if uname:
+            with _ACTIVE_BRIDGES_LOCK:
+                if _ACTIVE_BRIDGES.get(uname) is self:
+                    _ACTIVE_BRIDGES.pop(uname, None)
 
         self._reconnect_event.set()
         if tcp_sock is not None:
@@ -468,7 +710,6 @@ class TcpSessionBridge:
 
 
 def _read_http_request(conn: socket.socket) -> tuple[str, str, dict[str, str]] | None:
-    """Read raw HTTP request line and headers up to CRLFCRLF."""
     conn.settimeout(5.0)
     buf = bytearray()
     while b"\r\n\r\n" not in buf:
@@ -514,7 +755,6 @@ def _serve_static_file(conn: socket.socket, raw_target: str) -> None:
     if rel_path in ("", "/"):
         rel_path = "/index.html"
 
-    # Prevent path traversal outside UI_DIR
     clean_rel = os.path.normpath(rel_path).lstrip("\\/")
     full_path = os.path.abspath(os.path.join(UI_DIR, clean_rel))
     ui_root = os.path.abspath(UI_DIR)
@@ -582,7 +822,6 @@ def _handle_client_socket(conn: socket.socket, addr: tuple[str, int]) -> None:
                 "\r\n"
             ).encode("ascii")
             conn.sendall(handshake)
-            conn.settimeout(None)
 
             bridge = TcpSessionBridge(conn, tcp_host=TCP_HOST, tcp_port=TCP_PORT)
             bridge.start()
@@ -607,7 +846,6 @@ def _handle_client_socket(conn: socket.socket, addr: tuple[str, int]) -> None:
 
 
 def _detect_local_ips() -> list[str]:
-    """Best-effort discovery of local IPv4 addresses for phone access."""
     ips: set[str] = {"127.0.0.1"}
     try:
         hostname = socket.gethostname()
@@ -621,7 +859,6 @@ def _detect_local_ips() -> list[str]:
 
 
 def run_bridge(host: str = WEB_HOST, port: int = WEB_PORT) -> None:
-    """Start the HTTP static + WebSocket bridge server using raw sockets."""
     ips = _detect_local_ips()
     print(f"[WEB BRIDGE] Serving ui/ on http://127.0.0.1:{port}", flush=True)
     for ip in ips:

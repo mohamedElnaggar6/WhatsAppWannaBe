@@ -16,6 +16,11 @@ RECV_BUFFER_SIZE = 4096
 CLIENT_IDLE_TIMEOUT = 6.0  # Detect dead/airplane-mode clients within ~6s
 
 
+def _send_json_line(conn: socket.socket, payload: dict) -> None:
+    raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    conn.sendall(raw)
+
+
 def start_metrics_http_server(
     manager: ConnectionManager,
     host: str = DEFAULT_HOST,
@@ -121,6 +126,9 @@ def _relay_or_queue_message(msg, sender_id: str, manager: ConnectionManager) -> 
             print(f"[DUPLICATE] Dropped live retry {msg.msg_id} for {msg.recipient}")
             return
 
+        # Persist accepted message before/upon delivery so server restarts never lose it
+        manager.record_delivered_message(msg, effective_recipient=msg.recipient)
+
         # Translate the message into the recipient's active wire protocol (PIPE <-> JSON)
         wire_bytes = encodeMessage(msg, target_proto=target_proto)
         try:
@@ -134,7 +142,7 @@ def _relay_or_queue_message(msg, sender_id: str, manager: ConnectionManager) -> 
         print(f"[RELAY] {sender_id} -> {msg.recipient} ({msg.proto} -> {target_proto})")
         return
 
-    # Recipient is offline: enqueue in ordered per-user queue with msg_id deduplication
+    # Recipient is offline: enqueue in ordered per-user queue + SQLite with msg_id deduplication
     if manager.queue_offline_message(msg):
         print(f"[QUEUED] {sender_id} -> {msg.recipient} offline (id={msg.msg_id})")
     else:
@@ -148,7 +156,7 @@ def handle_client(conn: socket.socket, addr: tuple[str, int], manager: Connectio
     transport heartbeats, decodes protocol messages, routes or queues traffic,
     and guarantees thread-safe cleanup.
     """
-    # Use temporary "ip:port" ID until the client sends an explicit LOGIN frame
+    # Use temporary "ip:port" ID until the client sends an explicit LOGIN/REGISTER frame
     client_id = f"{addr[0]}:{addr[1]}"
     is_logged_in = False
     manager.add_client(client_id, conn)
@@ -191,7 +199,67 @@ def handle_client(conn: socket.socket, addr: tuple[str, int], manager: Connectio
 
                     print(f"[DECODED] from {client_id}: {msg.proto} {msg.msg_type} -> {msg.payload!r}")
 
-                    if msg.msg_type == "login":
+                    if msg.msg_type == "register":
+                        ok, reason = manager.store.register_user(msg.sender, msg.password or "")
+                        if not ok:
+                            print(f"[REGISTER REJECTED] {msg.sender}: {reason}")
+                            _send_json_line(
+                                conn,
+                                {
+                                    "proto": "json",
+                                    "type": "auth",
+                                    "action": "register",
+                                    "ok": False,
+                                    "user": msg.sender,
+                                    "error": reason,
+                                },
+                            )
+                            continue
+
+                        old_id = client_id
+                        client_id = manager.bind_user(old_id, msg.sender, conn, msg.proto)
+                        is_logged_in = True
+                        print(f"[REGISTER OK] {old_id} registered & logged in as {client_id} ({msg.proto})")
+                        _send_json_line(
+                            conn,
+                            {
+                                "proto": "json",
+                                "type": "auth",
+                                "action": "register",
+                                "ok": True,
+                                "user": client_id,
+                                "message": reason,
+                            },
+                        )
+                        history_items = manager.get_user_history(client_id)
+                        if history_items:
+                            _send_json_line(
+                                conn,
+                                {
+                                    "proto": "json",
+                                    "type": "history",
+                                    "user": client_id,
+                                    "items": history_items,
+                                },
+                            )
+
+                    elif msg.msg_type == "login":
+                        ok, reason = manager.store.authenticate_user(msg.sender, msg.password)
+                        if not ok:
+                            print(f"[LOGIN REJECTED] {msg.sender}: {reason}")
+                            _send_json_line(
+                                conn,
+                                {
+                                    "proto": "json",
+                                    "type": "auth",
+                                    "action": "login",
+                                    "ok": False,
+                                    "user": msg.sender,
+                                    "error": reason,
+                                },
+                            )
+                            continue
+
                         old_id = client_id
                         # Atomically swap temporary "ip:port" key for the authenticated username,
                         # record which wire protocol ("pipe" or "json") this client speaks,
@@ -199,12 +267,52 @@ def handle_client(conn: socket.socket, addr: tuple[str, int], manager: Connectio
                         client_id = manager.bind_user(old_id, msg.sender, conn, msg.proto)
                         is_logged_in = True
                         print(f"[LOGIN] {old_id} logged in as {client_id} ({msg.proto})")
+                        _send_json_line(
+                            conn,
+                            {
+                                "proto": "json",
+                                "type": "auth",
+                                "action": "login",
+                                "ok": True,
+                                "user": client_id,
+                                "message": reason,
+                            },
+                        )
+                        history_items = manager.get_user_history(client_id)
+                        if history_items:
+                            _send_json_line(
+                                conn,
+                                {
+                                    "proto": "json",
+                                    "type": "history",
+                                    "user": client_id,
+                                    "items": history_items,
+                                },
+                            )
 
                     elif msg.msg_type == "msg":
                         if not is_logged_in:
                             print(f"[REJECT] Unauthenticated message from {client_id}")
                             continue
                         _relay_or_queue_message(msg, client_id, manager)
+
+                    elif msg.msg_type == "join":
+                        if not is_logged_in:
+                            print(f"[REJECT] Unauthenticated join from {client_id}")
+                            continue
+                        members = manager.join_group(client_id, msg.group_id or "")
+                        print(f"[GROUP JOIN] {client_id} joined '{msg.group_id}' (members={members})")
+
+                    elif msg.msg_type == "grp_msg":
+                        if not is_logged_in:
+                            print(f"[REJECT] Unauthenticated group msg from {client_id}")
+                            continue
+                        manager.join_group(client_id, msg.group_id or "")
+                        relayed_n, queued_n = manager.relay_or_queue_group_message(msg, client_id)
+                        print(
+                            f"[GROUP RELAY] {client_id} -> group '{msg.group_id}' "
+                            f"({msg.proto}) | relayed={relayed_n} queued={queued_n}"
+                        )
 
     except TimeoutError:
         # Occurs when a client enters airplane mode and stops sending PING heartbeats
